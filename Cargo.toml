@@ -1,0 +1,46 @@
+[package]
+name = "rfdm"
+version = "0.1.0"
+edition = "2021"
+description = "A cross-platform terminal download manager inspired by Free Download Manager"
+license = "MIT"
+
+[features]
+default = ["torrent"]
+# BitTorrent / magnet support (pulls a large dependency tree; disable for a faster build).
+torrent = ["dep:librqbit"]
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3", default-features = false }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+directories = "5"
+fs2 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+md-5 = "0.10"
+open = "5"
+percent-encoding = "2"
+rand = "0.8"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "json"] }
+roxmltree = "0.20"
+scraper = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+suppaftp = { version = "8", features = ["tokio"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.8"
+url = "2"
+which = "6"
+librqbit = { version = "8", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
