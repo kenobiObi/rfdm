@@ -1,0 +1,14 @@
+# Rust build output
+/target/
+
+# Logs and local data
+*.log
+*.part
+downloads/
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
