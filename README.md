@@ -39,17 +39,15 @@ project and add the `rfdm` command to your system.
 **Linux (Ubuntu/Debian, Fedora) and macOS**
 
 ```bash
-git clone https://github.com/kenobiObi/rfdm.git
-cd rfdm
+git clone https://github.com/kenobiObi/rfdm.git && cd rfdm
 chmod +x install.sh
-./install.sh
+bash install.sh
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-git clone https://github.com/kenobiObi/rfdm.git
-cd rfdm
+git clone https://github.com/kenobiObi/rfdm.git && cd rfdm
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
