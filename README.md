@@ -17,6 +17,7 @@ Python project [fdm-tui](https://github.com/kenobiObi/fdm-tui).
 - Fast, resumable downloads
 - Download queue and management
 - Video downloads from the web
+- BitTorrent downloads from magnet links and `.torrent` files (DHT, trackers, pause/resume)
 - Cross-platform: Linux, macOS, Windows
 
 > The feature set follows the Free Download Manager model and is still growing.
