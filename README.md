@@ -125,11 +125,11 @@ installé séparément (fusion vidéo+audio, conversion audio). `rfdm doctor` af
 
 ## Utilisation rapide
 
-* `a` ajouter un lien · `v` ajouter une vidéo · `T` ajouter un torrent (liens magnet et fichiers .torrent ensemble, `Ctrl+O` pour choisir des fichiers) · `Espace` pause/reprise · `d` supprimer
-* `Entrée` propriétés · `/` rechercher · `t` mode de trafic · `z` planificateur · `,` réglages
-* `?` aide complète · `q` quitter (les téléchargements sont repris au prochain lancement)
+* `a` add link · `v` add video · `T` add a torrent (magnet link and .torrent file both, `Ctrl+O` to select file) · `Espace` pause/continue · `d` delete
+* `Entrée` proprieties · `/` research · `t` traffic mode · `z` planner · `,` settings
+* `?` help · `q` quit (downloads will be resume in next launch)
 * Lots : `img[001-100].jpg`, `[a-e]`, `[1-20:5]`, `fichier.[png,jpg]`
-* Sans interface : `rfdm get <liens> -o DOSSIER -c 8 --limit 2000`
+* without interface : `rfdm get <liens> -o DOSSIER -c 8 --limit 2000`
 
 ## Limites par rapport à FDM
 Pas de SFTP/FTPS, pas d'extension navigateur fournie (mais une API locale protégée par jeton),
