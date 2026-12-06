@@ -183,24 +183,38 @@ impl Manager {
 
     // ---------------------------------------------------------------- adding
 
-    /// Adds every whitespace-separated link of `text`, expanding batch patterns.
-    pub fn add_text(&self, text: &str, template: &NewDownload) -> AddReport {
+    /// Adds a list of links, magnet links and `.torrent` files. Batch patterns are expanded
+    /// for ordinary links; local `.torrent` files are copied into the application data folder
+    /// so that the download keeps working if the original file is moved.
+    pub fn add_items(&self, items: Vec<String>, template: &NewDownload) -> AddReport {
         let mut report = AddReport::default();
         let mut st = self.lock();
-        for token in text.split_whitespace() {
-            let urls = match batch::expand(token) {
-                Ok(u) => u,
-                Err(e) => {
-                    report.errors.push(format!("{token}: {e}"));
-                    continue;
+        for item in items {
+            let urls = if detect::is_torrent_source(&item) {
+                vec![item.clone()]
+            } else {
+                match batch::expand(&item) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        report.errors.push(format!("{item}: {e}"));
+                        continue;
+                    }
                 }
             };
             for url in urls {
+                let label = util::truncate_middle(&url, 60);
+                let prepared = match prepare_source(&self.inner.paths, &url) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        report.errors.push(format!("{label}: {e}"));
+                        continue;
+                    }
+                };
                 let mut req = template.clone();
-                req.url = url.clone();
+                req.url = prepared;
                 match add_locked(&mut st, req) {
                     Ok(id) => report.ids.push(id),
-                    Err(e) => report.errors.push(format!("{}: {e}", util::truncate_middle(&url, 60))),
+                    Err(e) => report.errors.push(format!("{label}: {e}")),
                 }
             }
         }
@@ -217,6 +231,14 @@ impl Manager {
         let mut st = self.lock();
         for req in reqs {
             let label = util::truncate_middle(&req.url, 60);
+            let mut req = req;
+            match prepare_source(&self.inner.paths, &req.url) {
+                Ok(u) => req.url = u,
+                Err(e) => {
+                    report.errors.push(format!("{label}: {e}"));
+                    continue;
+                }
+            }
             match add_locked(&mut st, req) {
                 Ok(id) => report.ids.push(id),
                 Err(e) => report.errors.push(format!("{label}: {e}")),
@@ -684,12 +706,23 @@ fn add_locked(st: &mut State, req: NewDownload) -> Result<DownloadId> {
         }
     }
 
-    if let Some(existing) = st.downloads.iter().find(|d| d.url == url && !matches!(d.status, Status::Completed | Status::Failed)) {
+    let magnet = detect::parse_magnet(&url);
+    let same_torrent = |other: &str| match (&magnet, detect::parse_magnet(other)) {
+        (Some(a), Some(b)) => a.info_hash.is_some() && a.info_hash == b.info_hash,
+        _ => false,
+    };
+    if let Some(existing) = st
+        .downloads
+        .iter()
+        .find(|d| (d.url == url || same_torrent(&d.url)) && !matches!(d.status, Status::Completed | Status::Failed))
+    {
         bail!("already in the list (#{})", existing.id);
     }
 
     let cfg = &st.config;
-    let name = req.name.as_deref().map(util::sanitize_filename).unwrap_or_default();
+    // A magnet link may carry a display name, shown until the real metadata is known.
+    let requested_name = req.name.clone().or_else(|| magnet.as_ref().and_then(|m| m.name.clone()));
+    let name = requested_name.as_deref().map(util::sanitize_filename).unwrap_or_default();
     let category = if !name.is_empty() {
         Category::from_name(&name)
     } else {
@@ -869,6 +902,27 @@ fn delete_files_of(dl: &Download) {
     } else {
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Validates a link and, for local `.torrent` files, stores a private copy of the file.
+fn prepare_source(paths: &Paths, url: &str) -> Result<String> {
+    if !detect::is_torrent_source(url) || url.starts_with("magnet:") || url.contains("://") {
+        return Ok(url.to_string());
+    }
+    let path = std::path::Path::new(url);
+    let bytes = std::fs::read(path).map_err(|e| anyhow!("cannot read the .torrent file: {e}"))?;
+    if bytes.first() != Some(&b'd') {
+        bail!("not a valid .torrent file");
+    }
+    std::fs::create_dir_all(&paths.torrent_dir)?;
+    let digest = {
+        use sha1::Digest;
+        hex::encode(&sha1::Sha1::digest(&bytes)[..6])
+    };
+    let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.torrent".into());
+    let copy = paths.torrent_dir.join(format!("{digest}-{}", util::sanitize_filename(&file_name)));
+    std::fs::write(&copy, &bytes)?;
+    Ok(copy.to_string_lossy().to_string())
 }
 
 /// Bell, log entry and user command after a successful download.

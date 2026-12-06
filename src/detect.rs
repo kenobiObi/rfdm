@@ -37,6 +37,46 @@ fn looks_like_page(url: &Url) -> bool {
     }
 }
 
+/// Pieces of information carried by a magnet link.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MagnetInfo {
+    /// Lower-case hex (or base32) info hash from `xt=urn:btih:`.
+    pub info_hash: Option<String>,
+    /// Display name (`dn`).
+    pub name: Option<String>,
+    /// Direct peer hints (`x.pe`), as `host:port`.
+    pub peers: Vec<String>,
+}
+
+/// Parses the interesting parts of a magnet link; returns `None` for other schemes.
+pub fn parse_magnet(input: &str) -> Option<MagnetInfo> {
+    let url = Url::parse(input.trim()).ok()?;
+    if url.scheme() != "magnet" {
+        return None;
+    }
+    let mut info = MagnetInfo::default();
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "xt" => {
+                if let Some(hash) = value.strip_prefix("urn:btih:") {
+                    info.info_hash = Some(hash.to_ascii_lowercase());
+                }
+            }
+            "dn" => info.name = Some(value.to_string()).filter(|v| !v.is_empty()),
+            "x.pe" => info.peers.push(value.to_string()),
+            _ => {}
+        }
+    }
+    Some(info)
+}
+
+/// True for anything the torrent engine handles: magnet links, `.torrent` files or URLs.
+pub fn is_torrent_source(input: &str) -> bool {
+    let t = input.trim();
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("magnet:") || lower.split(['?', '#']).next().unwrap_or("").ends_with(".torrent")
+}
+
 /// Classifies a link. Returns the engine kind and whether an HTML answer should switch an
 /// HTTP download to the video engine.
 pub fn classify(input: &str, choice: KindChoice) -> Option<(Kind, bool)> {
@@ -54,7 +94,6 @@ pub fn classify(input: &str, choice: KindChoice) -> Option<(Kind, bool)> {
             }
             match choice {
                 KindChoice::Video => Some((Kind::Video, false)),
-                KindChoice::Direct => Some((Kind::Http, false)),
                 KindChoice::Auto => {
                     if is_video_host(&url) {
                         Some((Kind::Video, false))
@@ -73,6 +112,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_magnets() {
+        let m = parse_magnet("magnet:?xt=urn:btih:ABCDEF&dn=My%20File&x.pe=127.0.0.1:6881&tr=http%3A%2F%2Ft").unwrap();
+        assert_eq!(m.info_hash.as_deref(), Some("abcdef"));
+        assert_eq!(m.name.as_deref(), Some("My File"));
+        assert_eq!(m.peers, ["127.0.0.1:6881"]);
+        assert!(parse_magnet("http://x").is_none());
+    }
+
+    #[test]
+    fn detects_torrent_sources() {
+        assert!(is_torrent_source("magnet:?xt=urn:btih:abc"));
+        assert!(is_torrent_source("/home/u/My Files/a.TORRENT"));
+        assert!(is_torrent_source("https://x.org/a.torrent?token=1"));
+        assert!(!is_torrent_source("https://x.org/a.zip"));
+    }
+
+    #[test]
     fn detects_kinds() {
         assert_eq!(classify("https://www.youtube.com/watch?v=x", KindChoice::Auto), Some((Kind::Video, false)));
         assert_eq!(classify("https://x.org/file.zip", KindChoice::Auto), Some((Kind::Http, false)));
@@ -80,6 +136,7 @@ mod tests {
         assert_eq!(classify("ftp://x.org/a.iso", KindChoice::Auto), Some((Kind::Ftp, false)));
         assert_eq!(classify("magnet:?xt=urn:btih:abc", KindChoice::Auto), Some((Kind::Torrent, false)));
         assert_eq!(classify("https://x.org/a", KindChoice::Video), Some((Kind::Video, false)));
+        assert_eq!(classify("/home/u/my files/a.torrent", KindChoice::Auto), Some((Kind::Torrent, false)));
         assert_eq!(classify("nonsense", KindChoice::Auto), None);
     }
 }

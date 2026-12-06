@@ -15,6 +15,8 @@ pub struct Paths {
     pub state_file: PathBuf,
     pub log_file: PathBuf,
     pub bin_dir: PathBuf,
+    /// Private copies of the `.torrent` files that were added, so downloads survive moved files.
+    pub torrent_dir: PathBuf,
 }
 
 impl Paths {
@@ -39,6 +41,7 @@ impl Paths {
             config_file: config_override.unwrap_or_else(|| config_dir.join("config.toml")),
             state_file: data_dir.join("downloads.json"),
             log_file: data_dir.join("rfdm.log"),
+            torrent_dir: data_dir.join("torrents"),
             bin_dir,
         })
     }

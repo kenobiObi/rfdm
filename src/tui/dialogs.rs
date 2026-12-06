@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveTime;
+use ratatui::style::Color;
 
 use super::form::Form;
-use crate::batch;
+use crate::{batch, detect, sources};
 use crate::config::{Config, PostAction, TrafficMode};
 use crate::model::{Download, KindChoice, NewDownload, VideoQuality};
 
@@ -20,25 +21,24 @@ fn labels<T: Copy>(items: &[T], f: impl Fn(T) -> &'static str) -> Vec<&'static s
 
 // ------------------------------------------------------------------ add
 
-pub fn add_form(cfg: &Config, video: bool, prefill: &str) -> Form {
-    let d = &cfg.video.defaults;
-    Form::new(if video { "Add video download" } else { "Add download" })
-        .text("url", "Link(s)", prefill, "http(s)/ftp/magnet links separated by spaces. Patterns: img[001-100].jpg  [a-e]  [1-20:5]  [png,jpg]")
-        .choice(
-            "kind",
-            "Link type",
-            &labels(&KindChoice::ALL, KindChoice::label),
-            if video { KindChoice::Video.label() } else { KindChoice::Auto.label() },
-            "Auto-detect uses yt-dlp for known video sites and for web pages without a file",
-        )
+/// The three kinds of "add" dialogs, each tailored to its purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddMode {
+    Direct,
+    Video,
+    Torrent,
+}
+
+/// Direct download of a file (HTTP, HTTPS, FTP).
+pub fn add_form(cfg: &Config, prefill: &str) -> Form {
+    Form::new("Add download")
+        .with_accent(Color::Cyan)
+        .with_intro("Files from HTTP, HTTPS or FTP links. Links of video sites are handed to the video engine automatically.")
+        .text("url", "Link(s)", prefill, "Several links separated by spaces. Patterns: img[001-100].jpg  [a-e]  [1-20:5]  photo.[png,jpg]")
         .text("dir", "Save to", "", "Empty = default folder (sorted into sub-folders by file type)")
         .text("name", "File name", "", "Only used for a single link; empty = taken from the server")
         .number("connections", "Connections", cfg.default_connections as u64, "Parallel connections for this download (1-32)")
         .number("limit", "Speed limit (KiB/s)", 0, "0 = unlimited")
-        .choice("quality", "Video quality", &labels(&VideoQuality::ALL, VideoQuality::label), d.quality.label(), "Ctrl+F fetches the qualities really offered by the site")
-        .choice("audio_format", "Audio format", &AUDIO_FORMATS, &d.audio_format, "Used with quality 'Audio only' (needs ffmpeg for conversion)")
-        .boolean("subs", "Subtitles", d.subtitles, "Download subtitles (languages set in the settings)")
-        .boolean("playlist", "Whole playlist", d.playlist, "Download every video of a playlist/channel link")
         .text("referer", "Referer", "", "Some servers require the page the link came from")
         .text("cookies", "Cookies", "", "Raw Cookie header value, e.g. session=abc; token=xyz")
         .text("username", "User name", "", "HTTP/FTP authentication")
@@ -48,44 +48,110 @@ pub fn add_form(cfg: &Config, video: bool, prefill: &str) -> Form {
         .boolean("start", "Start now", true, "Off = add in the paused state")
 }
 
-/// Turns the add form into the link text and a request template.
-pub fn build_add(form: &Form, cfg: &Config) -> Result<(String, NewDownload)> {
-    let text = form.get("url").trim().to_string();
-    if text.is_empty() {
+/// Video and audio from YouTube and ~1000 other sites.
+pub fn video_form(cfg: &Config, prefill: &str) -> Form {
+    let d = &cfg.video.defaults;
+    Form::new("Add video")
+        .with_accent(Color::Magenta)
+        .with_intro("Videos, music and playlists from YouTube and ~1000 sites (yt-dlp). Ctrl+F shows the title and the qualities really offered.")
+        .text("url", "Video / playlist link(s)", prefill, "One or several page links separated by spaces")
+        .choice("quality", "Quality", &labels(&VideoQuality::ALL, VideoQuality::label), d.quality.label(), "Best available, a maximum resolution, or audio only")
+        .choice("audio_format", "Audio format", &AUDIO_FORMATS, &d.audio_format, "Used with 'Audio only' (conversion needs ffmpeg)")
+        .boolean("playlist", "Whole playlist", d.playlist, "Download every video of a playlist or channel link into its own folder")
+        .boolean("subs", "Subtitles", d.subtitles, "Languages are set in the settings")
+        .boolean("thumbnail", "Embed thumbnail", d.embed_thumbnail, "Cover image inside the file (needs ffmpeg)")
+        .text("browser", "Login cookies from", &d.cookies_from_browser, "firefox, chrome, edge, brave... for private or age-restricted videos (empty = none)")
+        .text("dir", "Save to", "", "Empty = default folder (Video or Music)")
+        .number("limit", "Speed limit (KiB/s)", 0, "0 = unlimited")
+        .boolean("start", "Start now", true, "Off = add in the paused state")
+}
+
+/// Magnet links and .torrent files, mixed freely.
+pub fn torrent_form(prefill: &str) -> Form {
+    Form::new("Add torrent")
+        .with_accent(Color::Green)
+        .with_intro("Magnet links and .torrent files (local paths or URLs), in any mix. Drop a file into the terminal to paste its path.")
+        .text("sources", "Magnet links / .torrent", prefill, "Spaces separate items (quote paths with spaces). A folder adds all its .torrent files")
+        .text("dir", "Save to", "", "Empty = default folder (Torrents)")
+        .number("limit", "Download limit (KiB/s)", 0, "0 = unlimited")
+        .boolean("start", "Start now", true, "Off = add in the paused state")
+}
+
+fn opt(form: &Form, id: &str) -> Option<String> {
+    Some(form.get(id).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Turns the direct-download form into the links and a request template.
+pub fn build_direct(form: &Form) -> Result<(Vec<String>, NewDownload)> {
+    let items: Vec<String> = form.get("url").split_whitespace().map(str::to_string).collect();
+    if items.is_empty() {
         bail!("enter at least one link");
     }
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let single = tokens.len() == 1 && batch::expand(tokens[0]).map(|v| v.len() == 1).unwrap_or(false);
-    let opt = |id: &str| Some(form.get(id).trim().to_string()).filter(|s| !s.is_empty());
-
-    let mut video = cfg.video.defaults.clone();
-    video.quality = VideoQuality::from_label(form.get("quality"));
-    video.audio_format = form.get("audio_format").to_string();
-    video.subtitles = form.get_bool("subs");
-    video.playlist = form.get_bool("playlist");
-
-    let checksum = match opt("checksum") {
+    let single = items.len() == 1 && batch::expand(&items[0]).map(|v| v.len() == 1).unwrap_or(false);
+    let checksum = match opt(form, "checksum") {
         Some(c) => Some(c.parse().map_err(|e| anyhow!("checksum: {e}"))?),
         None => None,
     };
     let connections = form.get_u64("connections");
     let template = NewDownload {
-        kind: KindChoice::from_label(form.get("kind")),
-        dir: opt("dir").map(PathBuf::from),
-        name: if single { opt("name") } else { None },
+        kind: KindChoice::Auto,
+        dir: opt(form, "dir").map(PathBuf::from),
+        name: if single { opt(form, "name") } else { None },
         connections: (connections > 0).then_some(connections as u32),
         speed_limit_kib: form.get_u64("limit"),
-        referer: opt("referer"),
-        cookies: opt("cookies"),
-        username: opt("username"),
-        password: opt("password"),
+        referer: opt(form, "referer"),
+        cookies: opt(form, "cookies"),
+        username: opt(form, "username"),
+        password: opt(form, "password"),
         mirrors: if single { form.get("mirrors").split_whitespace().map(str::to_string).collect() } else { Vec::new() },
         checksum: if single { checksum } else { None },
+        start: form.get_bool("start"),
+        ..NewDownload::default()
+    };
+    Ok((items, template))
+}
+
+/// Turns the video form into the links and a request template.
+pub fn build_video(form: &Form, cfg: &Config) -> Result<(Vec<String>, NewDownload)> {
+    let items: Vec<String> = form.get("url").split_whitespace().map(str::to_string).collect();
+    if items.is_empty() {
+        bail!("enter at least one video link");
+    }
+    let mut video = cfg.video.defaults.clone();
+    video.quality = VideoQuality::from_label(form.get("quality"));
+    video.audio_format = form.get("audio_format").to_string();
+    video.playlist = form.get_bool("playlist");
+    video.subtitles = form.get_bool("subs");
+    video.embed_thumbnail = form.get_bool("thumbnail");
+    video.cookies_from_browser = form.get("browser").trim().to_string();
+    let template = NewDownload {
+        kind: KindChoice::Video,
+        dir: opt(form, "dir").map(PathBuf::from),
+        speed_limit_kib: form.get_u64("limit"),
         video: Some(video),
         start: form.get_bool("start"),
         ..NewDownload::default()
     };
-    Ok((text, template))
+    Ok((items, template))
+}
+
+/// Turns the torrent form into the sources and a request template.
+pub fn build_torrent(form: &Form) -> Result<(Vec<String>, NewDownload)> {
+    let items = sources::split_sources(form.get("sources"));
+    let items: Vec<String> = sources::expand_torrent_folders(items.iter().map(|i| sources::normalize(i)).collect());
+    if items.is_empty() {
+        bail!("enter a magnet link or the path of a .torrent file");
+    }
+    if let Some(bad) = items.iter().find(|i| !detect::is_torrent_source(i)) {
+        bail!("not a magnet link or .torrent file: {}", crate::util::truncate_middle(bad, 50));
+    }
+    let template = NewDownload {
+        dir: opt(form, "dir").map(PathBuf::from),
+        speed_limit_kib: form.get_u64("limit"),
+        start: form.get_bool("start"),
+        ..NewDownload::default()
+    };
+    Ok((items, template))
 }
 
 // ------------------------------------------------------------- settings

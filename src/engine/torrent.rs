@@ -1,5 +1,6 @@
 //! BitTorrent engine (magnet links and .torrent files) built on `librqbit`.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -13,11 +14,12 @@ use tokio::sync::OnceCell;
 
 use super::{fatal, io_error, target_dir, Job, Meta, Outcome};
 use crate::category::Category;
-use crate::util;
+use crate::{detect, util};
 
-static SESSION: OnceCell<Arc<Session>> = OnceCell::const_new();
+/// One shared session (DHT, listening port) plus the root folder it was created with.
+static SESSION: OnceCell<(Arc<Session>, PathBuf)> = OnceCell::const_new();
 
-async fn session(job: &Job) -> Result<Arc<Session>> {
+async fn session(job: &Job) -> Result<(Arc<Session>, PathBuf)> {
     let session = SESSION
         .get_or_try_init(|| async {
             let proxy = job.config.proxy.trim();
@@ -29,59 +31,84 @@ async fn session(job: &Job) -> Result<Arc<Session>> {
                 socks_proxy_url: proxy.starts_with("socks5").then(|| proxy.to_string()),
                 ..Default::default()
             };
-            Session::new_with_opts(job.config.download_dir.clone(), opts).await
+            let root = job.config.download_dir.clone();
+            Ok::<_, anyhow::Error>((Session::new_with_opts(root.clone(), opts).await?, root))
         })
         .await?;
     Ok(session.clone())
 }
 
+/// Peer hints from the magnet link (`x.pe`) and from the `RFDM_TORRENT_PEERS` environment
+/// variable (comma separated `host:port`, handy on isolated networks).
+fn initial_peers(source: &str) -> Vec<SocketAddr> {
+    let mut hints: Vec<String> = detect::parse_magnet(source).map(|m| m.peers).unwrap_or_default();
+    if let Ok(extra) = std::env::var("RFDM_TORRENT_PEERS") {
+        hints.extend(extra.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    }
+    hints.iter().filter_map(|h| h.to_socket_addrs().ok()).flatten().collect()
+}
+
 pub async fn run(job: Job) -> Result<Outcome> {
-    let session = session(&job).await?;
+    let (session, root) = session(&job).await?;
     let dir = target_dir(&job.config, &job.dl, Category::Torrent);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| io_error("creating the download folder", e))?;
 
     let source = job.dl.url.clone();
     let add = if source.starts_with("magnet:") || source.starts_with("http://") || source.starts_with("https://") {
-        AddTorrent::from_url(source)
+        AddTorrent::from_url(source.clone())
     } else {
         let bytes = tokio::fs::read(PathBuf::from(&source)).await.map_err(|e| io_error("reading the .torrent file", e))?;
         AddTorrent::from_bytes(bytes)
     };
+    let peers = initial_peers(&source);
+    let initial_peers = (!peers.is_empty()).then_some(peers);
+
+    // Phase 1: resolve the metadata (instant for .torrent files, a swarm lookup for magnets)
+    // without starting the transfer, to learn the real name and folder layout.
+    job.progress.set_detail("Fetching metadata… (waiting for peers from trackers/DHT; pause and resume to retry)");
+    let listing = tokio::select! {
+        r = session.add_torrent(
+            add,
+            Some(AddTorrentOptions { list_only: true, initial_peers: initial_peers.clone(), ..Default::default() }),
+        ) => r?,
+        _ = job.cancel.cancelled() => return Ok(Outcome::Paused),
+    };
+    let AddTorrentResponse::ListOnly(listing) = listing else {
+        return fatal("unexpected response while reading the torrent metadata");
+    };
+    // Multi-file torrents live in a folder named after the torrent; single files go straight in `dir`.
+    let sub_folder = listing.output_folder.strip_prefix(&root).map(PathBuf::from).unwrap_or_default();
+    let output = dir.join(&sub_folder);
+    let display_name = listing
+        .info
+        .name
+        .as_ref()
+        .map(|n| String::from_utf8_lossy(AsRef::<[u8]>::as_ref(n)).to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "torrent".to_string());
+    let name = util::sanitize_filename(&display_name);
+    job.emit_meta(Meta { name: Some(name), dir: Some(dir.clone()), category: Some(Category::Torrent), ..Meta::default() });
+
+    // Phase 2: the real download, from the metadata we already have.
     let limit = job.effective_limit_bps().min(u32::MAX as u64) as u32;
     let opts = AddTorrentOptions {
-        output_folder: Some(dir.to_string_lossy().to_string()),
+        output_folder: Some(output.to_string_lossy().to_string()),
         overwrite: true,
+        initial_peers,
         ratelimits: LimitsConfig { upload_bps: None, download_bps: NonZeroU32::new(limit) },
         ..Default::default()
     };
-    job.progress.set_detail("Fetching metadata…");
-    let response = tokio::select! {
-        r = session.add_torrent(add, Some(opts)) => r?,
-        _ = job.cancel.cancelled() => return Ok(Outcome::Paused),
-    };
+    let response = session.add_torrent(AddTorrent::from_bytes(listing.torrent_bytes.clone()), Some(opts)).await?;
     let (id, handle) = match response {
         AddTorrentResponse::Added(id, h) | AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
         AddTorrentResponse::ListOnly(_) => return fatal("unexpected list-only response"),
     };
 
     job.progress.external_speed.store(true, Ordering::Relaxed);
-    let mut announced: Option<String> = None;
     let outcome = loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             _ = job.cancel.cancelled() => break Outcome::Paused,
-        }
-        if let Some(name) = handle.name() {
-            if announced.as_deref() != Some(name.as_str()) {
-                let name = util::sanitize_filename(&name);
-                job.emit_meta(Meta {
-                    name: Some(name.clone()),
-                    dir: Some(dir.clone()),
-                    category: Some(Category::Torrent),
-                    ..Meta::default()
-                });
-                announced = Some(name);
-            }
         }
         let stats = handle.stats();
         if let Some(err) = &stats.error {
@@ -98,7 +125,14 @@ pub async fn run(job: Job) -> Result<Outcome> {
                 let eta = if speed > 0 { remaining / speed } else { u64::MAX };
                 job.progress.eta.store(eta, Ordering::Relaxed);
                 job.progress.connections.store(1, Ordering::Relaxed);
-                job.progress.set_detail(format!("Torrent: {}", state_label(&stats.state)));
+                let peers = &live.snapshot.peer_stats;
+                job.progress.set_detail(format!(
+                    "Torrent: {} — peers {} connected / {} known — uploaded {}",
+                    state_label(&stats.state),
+                    peers.live,
+                    peers.seen,
+                    util::format_bytes(stats.uploaded_bytes)
+                ));
             }
             None => {
                 job.progress.speed.store(0, Ordering::Relaxed);

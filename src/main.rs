@@ -16,6 +16,7 @@ mod model;
 mod power;
 mod scheduler;
 mod server;
+mod sources;
 mod spider;
 mod store;
 mod tools;
@@ -58,6 +59,9 @@ async fn real_main() -> Result<()> {
             // The headless mode keeps its own state so it never touches the interface's queue.
             paths.state_file = paths.state_file.with_file_name("headless.json");
             let _ = std::fs::remove_file(&paths.state_file);
+            if std::env::var_os("RUST_LOG").is_some() {
+                tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+            }
             let mut template = NewDownload { dir: output, connections, speed_limit_kib: limit.unwrap_or(0), start: true, ..NewDownload::default() };
             if let Some(c) = checksum {
                 template.checksum = Some(c.parse()?);
@@ -89,6 +93,7 @@ fn parse_quality(q: &str) -> VideoQuality {
 
 async fn run_tui(paths: Paths, config: Config, urls: Vec<String>, forward: bool) -> Result<()> {
     // `rfdm add` hands the links to a running instance when there is one.
+    let urls: Vec<String> = urls.iter().map(|u| sources::normalize(u)).collect();
     if forward && !urls.is_empty() && config.server.enabled && server::send_to_running(config.server.port, &config.server.token, &urls).await? {
         println!("Sent {} link(s) to the running instance.", urls.len());
         return Ok(());
@@ -124,7 +129,7 @@ async fn headless(paths: Arc<Paths>, config: Config, urls: Vec<String>, template
     }
     let (manager, rx) = Manager::new(paths, config)?;
     manager.start(rx);
-    let report = manager.add_text(&urls.join(" "), &template);
+    let report = manager.add_items(urls.iter().map(|u| sources::normalize(u)).collect(), &template);
     for e in &report.errors {
         eprintln!("skipped: {e}");
     }
@@ -154,6 +159,9 @@ async fn headless(paths: Arc<Paths>, config: Config, urls: Vec<String>, template
                     d.status.label(),
                     d.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default()
                 );
+                if !d.detail.is_empty() {
+                    println!("      {}", d.detail);
+                }
             }
         }
         if pending == 0 {

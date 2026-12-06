@@ -1,6 +1,7 @@
 //! A small generic form widget used by every dialog (add, settings, schedule, properties).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
@@ -36,6 +37,10 @@ pub struct Form {
     pub focus: usize,
     /// Free text shown under the fields (errors, fetched video info, ...).
     pub note: String,
+    /// One-line description shown at the top of the dialog.
+    pub intro: String,
+    /// Colour of the border and of the focused field.
+    pub accent: Color,
 }
 
 fn byte_index(s: &str, chars: usize) -> usize {
@@ -44,7 +49,17 @@ fn byte_index(s: &str, chars: usize) -> usize {
 
 impl Form {
     pub fn new(title: impl Into<String>) -> Self {
-        Self { title: title.into(), fields: Vec::new(), focus: 0, note: String::new() }
+        Self { title: title.into(), fields: Vec::new(), focus: 0, note: String::new(), intro: String::new(), accent: Color::Cyan }
+    }
+
+    pub fn with_intro(mut self, intro: &str) -> Self {
+        self.intro = intro.to_string();
+        self
+    }
+
+    pub fn with_accent(mut self, accent: Color) -> Self {
+        self.accent = accent;
+        self
     }
 
     fn push(mut self, id: &'static str, label: &str, kind: FieldKind, value: String, hint: &str) -> Self {
@@ -101,6 +116,17 @@ impl Form {
     }
 
     /// Inserts pasted text into the focused text field (newlines become spaces).
+    /// Appends text to a field, separated by a space when the field is not empty.
+    pub fn append(&mut self, id: &str, text: &str) {
+        if let Some(f) = self.fields.iter_mut().find(|f| f.id == id) {
+            if !f.value.is_empty() && !f.value.ends_with(' ') {
+                f.value.push(' ');
+            }
+            f.value.push_str(text);
+            f.cursor = f.value.chars().count();
+        }
+    }
+
     pub fn paste(&mut self, text: &str) {
         let Some(f) = self.fields.get_mut(self.focus) else { return };
         if !matches!(f.kind, FieldKind::Text | FieldKind::Password | FieldKind::Number) {

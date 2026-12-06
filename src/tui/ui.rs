@@ -6,7 +6,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table, Wrap};
 use ratatui::Frame;
 
-use super::app::{count_for, App, Dialog, Filter, Focus};
+use super::app::{count_for, App, Dialog, Filter, Focus, LinksPurpose};
+use super::dialogs::AddMode;
 use super::form::{FieldKind, Form};
 use crate::manager::{LogLevel, State};
 use crate::model::{Download, Status};
@@ -273,7 +274,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, st: &State) {
         Line::raw("")
     };
     frame.render_widget(Paragraph::new(first), rows[0]);
-    let hints = " a Add  v Video  Space Pause/Resume  d Remove  Enter Properties  / Search  t Traffic  z Schedule  , Settings  ? Help  q Quit";
+    let hints = " a Add  v Video  T Torrent  Space Pause/Resume  d Remove  Enter Properties  / Search  t Traffic  z Schedule  , Settings  ? Help  q Quit";
     frame.render_widget(Paragraph::new(hints).style(Style::default().fg(Color::Black).bg(Color::Gray)), rows[1]);
 }
 
@@ -285,12 +286,16 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 fn draw_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, st: &State) {
     match dialog {
-        Dialog::Add(f) | Dialog::Settings(f) | Dialog::Schedule(f) | Dialog::Properties(_, f) => {
-            let footer = match dialog {
-                Dialog::Add(_) => "Enter add · Tab/↑↓ move · ←→/Space change · Ctrl+F video info · Esc cancel",
-                _ => "Enter save · Tab/↑↓ move · ←→/Space change · Esc cancel",
+        Dialog::Add(mode, f) => {
+            let footer = match mode {
+                AddMode::Direct => "Enter add · Tab/↑↓ move · ←→/Space change · Esc cancel",
+                AddMode::Video => "Enter add · Tab/↑↓ move · ←→/Space change · Ctrl+F video info · Esc cancel",
+                AddMode::Torrent => "Enter add · Tab/↑↓ move · Ctrl+O pick .torrent files · Esc cancel",
             };
             draw_form(frame, area, f, footer);
+        }
+        Dialog::Settings(f) | Dialog::Schedule(f) | Dialog::Properties(_, f) => {
+            draw_form(frame, area, f, "Enter save · Tab/↑↓ move · ←→/Space change · Esc cancel");
         }
         Dialog::Prompt(f, _) => draw_form(frame, area, f, "Enter confirm · Esc cancel"),
         Dialog::Confirm { text, .. } => {
@@ -306,7 +311,11 @@ fn draw_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, st: &State) {
         Dialog::Links(state) => {
             let rect = centered(area, area.width.saturating_sub(8).min(110), area.height.saturating_sub(4));
             frame.render_widget(Clear, rect);
-            let block = Block::default().borders(Borders::ALL).title(" Links found — Space toggle · a all/none · Enter add selected · Esc cancel ").border_style(Style::default().fg(ACCENT));
+            let title = match state.purpose {
+                LinksPurpose::Grabbed => " Links found — Space toggle · a all/none · Enter add selected · Esc cancel ",
+                LinksPurpose::TorrentFiles(_) => " .torrent files found — Space toggle · a all/none · Enter use selected · Esc back ",
+            };
+            let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(ACCENT));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
             let h = inner.height as usize;
@@ -362,34 +371,42 @@ fn draw_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, st: &State) {
 
 fn draw_form(frame: &mut Frame, area: Rect, form: &Form, footer: &str) {
     let note_lines = if form.note.is_empty() { 0 } else { 2 };
-    let want = form.fields.len() as u16 + 5 + note_lines;
+    let intro_lines: u16 = if form.intro.is_empty() { 0 } else { 3 };
+    let want = form.fields.len() as u16 + 5 + note_lines + intro_lines;
+    let accent = form.accent;
     let rect = centered(area, area.width.saturating_sub(6).min(100), want.min(area.height.saturating_sub(2)));
     frame.render_widget(Clear, rect);
-    let block = Block::default().borders(Borders::ALL).title(format!(" {} ", form.title)).border_style(Style::default().fg(ACCENT));
+    let block = Block::default().borders(Borders::ALL).title(format!(" {} ", form.title)).border_style(Style::default().fg(accent));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(note_lines), Constraint::Length(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(intro_lines), Constraint::Min(1), Constraint::Length(note_lines), Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
+    if intro_lines > 0 {
+        frame.render_widget(
+            Paragraph::new(form.intro.clone()).style(Style::default().fg(accent).add_modifier(Modifier::ITALIC)).wrap(Wrap { trim: true }),
+            parts[0],
+        );
+    }
 
-    let rows = parts[0].height as usize;
+    let rows = parts[1].height as usize;
     let start = form.focus.saturating_sub(rows.saturating_sub(1));
-    let label_w = 30usize.min(parts[0].width as usize / 2);
-    let value_w = (parts[0].width as usize).saturating_sub(label_w + 2).max(4);
+    let label_w = 30usize.min(parts[1].width as usize / 2);
+    let value_w = (parts[1].width as usize).saturating_sub(label_w + 2).max(4);
     let mut lines: Vec<Line> = Vec::new();
     for (i, f) in form.fields.iter().enumerate().skip(start).take(rows) {
         let focused = i == form.focus;
-        let label_style = if focused { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Gray) };
+        let label_style = if focused { Style::default().fg(accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Gray) };
         let mut spans = vec![Span::styled(format!("{:<w$} ", f.label, w = label_w), label_style)];
         match &f.kind {
             FieldKind::Bool => {
                 let on = f.value == "true";
-                spans.push(Span::styled(if on { "[x]" } else { "[ ]" }, if focused { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() }));
+                spans.push(Span::styled(if on { "[x]" } else { "[ ]" }, if focused { Style::default().fg(Color::Black).bg(accent) } else { Style::default() }));
             }
             FieldKind::Choice(_) => {
                 let text = format!("◀ {} ▶", f.value);
-                spans.push(Span::styled(text, if focused { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default().fg(Color::Green) }));
+                spans.push(Span::styled(text, if focused { Style::default().fg(Color::Black).bg(accent) } else { Style::default().fg(Color::Green) }));
             }
             FieldKind::Text | FieldKind::Password | FieldKind::Number => {
                 let chars: Vec<char> = if f.kind == FieldKind::Password { f.value.chars().map(|_| '•').collect() } else { f.value.chars().collect() };
@@ -415,18 +432,19 @@ fn draw_form(frame: &mut Frame, area: Rect, form: &Form, footer: &str) {
         }
         lines.push(Line::from(spans));
     }
-    frame.render_widget(Paragraph::new(lines), parts[0]);
+    frame.render_widget(Paragraph::new(lines), parts[1]);
     if note_lines > 0 {
-        frame.render_widget(Paragraph::new(form.note.clone()).style(Style::default().fg(Color::Yellow)).wrap(Wrap { trim: true }), parts[1]);
+        frame.render_widget(Paragraph::new(form.note.clone()).style(Style::default().fg(Color::Yellow)).wrap(Wrap { trim: true }), parts[2]);
     }
     let hint = form.fields.get(form.focus).map(|f| f.hint.clone()).unwrap_or_default();
-    frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), parts[2]);
-    frame.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Gray)), parts[3]);
+    frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), parts[3]);
+    frame.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Gray)), parts[4]);
 }
 
 const HELP: &[&str] = &[
     "Downloads",
-    "  a  add link(s)            v  add a video (YouTube & 1000+ sites)",
+    "  a  add link(s) (HTTP/FTP)   v  add a video (YouTube & 1000+ sites)",
+    "  T  add torrent: magnet links and .torrent files, mixed (Ctrl+O picks files)",
     "  Space/p  pause or resume  s  start        P  pause all     S  resume all",
     "  r  restart from scratch   R  retry all failed",
     "  d/Del  remove from list   D  remove and delete files    C  clear completed",
@@ -447,6 +465,7 @@ const HELP: &[&str] = &[
     "  q or Ctrl+C  quit (running downloads are paused and resumed next time)",
     "Link patterns (add dialog)",
     "  img[001-100].jpg   [a-e]   [1-20:5] (step)   photo.[png,jpg]",
-    "Add dialog",
-    "  Ctrl+F  fetch the title and real qualities of a video link",
+    "Add dialogs",
+    "  Ctrl+F  (video) fetch the title and real qualities     Ctrl+O  (torrent) pick .torrent files",
+    "  Pasting a magnet link or dropping a .torrent file in the terminal opens the torrent dialog",
 ];

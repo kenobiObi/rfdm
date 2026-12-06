@@ -110,7 +110,7 @@ async fn handle(mut stream: TcpStream, manager: Manager, token: &str) -> Result<
                 start: true,
                 ..NewDownload::default()
             };
-            let report = manager.add_text(&urls.join(" "), &template);
+            let report = manager.add_items(urls.iter().flat_map(|u| u.split_whitespace().map(str::to_string)).collect(), &template);
             manager.log(LogLevel::Info, format!("Browser integration: {} link(s) received", report.ids.len()));
             let body = serde_json::json!({ "ok": report.errors.is_empty(), "added": report.ids.len(), "errors": report.errors });
             respond(&mut stream, "200 OK", &body.to_string()).await

@@ -269,24 +269,9 @@ pub struct NewDownload {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KindChoice {
+    /// Known video sites use the video engine, everything else the HTTP/FTP/torrent engines.
     #[default]
     Auto,
-    Direct,
+    /// Force the video engine (yt-dlp).
     Video,
-}
-
-impl KindChoice {
-    pub const ALL: [KindChoice; 3] = [KindChoice::Auto, KindChoice::Direct, KindChoice::Video];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            KindChoice::Auto => "Auto-detect",
-            KindChoice::Direct => "Direct link",
-            KindChoice::Video => "Video site (yt-dlp)",
-        }
-    }
-
-    pub fn from_label(s: &str) -> KindChoice {
-        Self::ALL.iter().copied().find(|k| k.label() == s).unwrap_or_default()
-    }
 }

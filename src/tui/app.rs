@@ -9,7 +9,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::dialogs;
+use super::dialogs::{self, AddMode};
 use super::form::{Form, FormEvent};
 use crate::category::Category;
 use crate::clipboard;
@@ -17,7 +17,7 @@ use crate::manager::{LogLevel, Manager, State};
 use crate::model::{Download, DownloadId, NewDownload, Status, VideoQuality};
 use crate::spider::Link;
 use crate::tools::{self, VideoInfo};
-use crate::{engine, import, spider, util};
+use crate::{detect, engine, import, sources, spider, util};
 
 /// Messages produced by background tasks for the interface.
 pub enum AppMsg {
@@ -91,13 +91,22 @@ pub enum PromptAction {
     Search,
 }
 
+/// What the list of found links is used for.
+pub enum LinksPurpose {
+    /// Links grabbed from a web page: added as new downloads.
+    Grabbed,
+    /// `.torrent` files found on disk: returned to the torrent dialog.
+    TorrentFiles(Form),
+}
+
 pub struct LinksState {
     pub items: Vec<(Link, bool)>,
     pub cursor: usize,
+    pub purpose: LinksPurpose,
 }
 
 pub enum Dialog {
-    Add(Form),
+    Add(AddMode, Form),
     Settings(Form),
     Schedule(Form),
     Properties(DownloadId, Form),
@@ -226,14 +235,11 @@ impl App {
             AppMsg::Toast(t) => self.toast(t),
             AppMsg::Clipboard(text) => {
                 if self.dialog.is_none() && self.clipboard_enabled.load(Ordering::Relaxed) {
-                    let links: Vec<&str> = text.split_whitespace().filter(|t| util::looks_like_url(t)).take(10).collect();
-                    let mut form = dialogs::add_form(&self.manager.config(), false, &links.join(" "));
-                    form.note = "Link detected in the clipboard".to_string();
-                    self.dialog = Some(Dialog::Add(form));
+                    self.route_links(&text, true);
                 }
             }
             AppMsg::VideoInfo(result) => {
-                if let Some(Dialog::Add(form)) = &mut self.dialog {
+                if let Some(Dialog::Add(AddMode::Video, form)) = &mut self.dialog {
                     match result {
                         Ok(info) => {
                             let mut note = format!("{} — {}", info.title, info.uploader);
@@ -263,7 +269,7 @@ impl App {
             AppMsg::Links(result) => match result {
                 Ok(links) if !links.is_empty() => {
                     let items = links.into_iter().map(|l| (l, true)).collect();
-                    self.dialog = Some(Dialog::Links(LinksState { items, cursor: 0 }));
+                    self.dialog = Some(Dialog::Links(LinksState { items, cursor: 0, purpose: LinksPurpose::Grabbed }));
                 }
                 Ok(_) => self.toast("No matching link found on that page"),
                 Err(e) => self.toast(format!("Cannot read the page: {e}")),
@@ -293,20 +299,48 @@ impl App {
 
     fn on_paste(&mut self, text: &str) {
         match &mut self.dialog {
-            Some(Dialog::Add(f)) | Some(Dialog::Settings(f)) | Some(Dialog::Schedule(f)) => f.paste(text),
+            Some(Dialog::Add(_, f)) | Some(Dialog::Settings(f)) | Some(Dialog::Schedule(f)) => f.paste(text),
             Some(Dialog::Properties(_, f)) | Some(Dialog::Prompt(f, _)) => f.paste(text),
             Some(_) => {}
-            None => {
-                let links: Vec<&str> = text.split_whitespace().filter(|t| util::looks_like_url(t)).collect();
-                if !links.is_empty() {
-                    self.open_add(false, &links.join(" "));
-                }
-            }
+            None => self.route_links(text, false),
         }
     }
 
-    fn open_add(&mut self, video: bool, prefill: &str) {
-        self.dialog = Some(Dialog::Add(dialogs::add_form(&self.manager.config(), video, prefill)));
+    /// Opens the right "add" dialog for pasted or copied text: magnet links and `.torrent`
+    /// files go to the torrent dialog, other links to the download dialog.
+    fn route_links(&mut self, text: &str, from_clipboard: bool) {
+        let items = sources::split_sources(text);
+        let (torrents, others): (Vec<String>, Vec<String>) = items.into_iter().partition(|i| detect::is_torrent_source(i));
+        let others: Vec<String> = others.into_iter().filter(|i| util::looks_like_url(i)).take(20).collect();
+        if !torrents.is_empty() {
+            let quoted: Vec<String> = torrents.iter().map(|t| sources::quote_if_needed(t)).collect();
+            let mut form = dialogs::torrent_form(&quoted.join(" "));
+            if from_clipboard {
+                form.note = "Torrent source detected in the clipboard".to_string();
+            }
+            self.dialog = Some(Dialog::Add(AddMode::Torrent, form));
+            if !others.is_empty() {
+                let template = NewDownload { start: true, ..NewDownload::default() };
+                let report = self.manager.add_items(others, &template);
+                self.toast(format!("{} other link(s) added directly", report.ids.len()));
+            }
+        } else if !others.is_empty() {
+            let mut form = dialogs::add_form(&self.manager.config(), &others.join(" "));
+            if from_clipboard {
+                form.note = "Link detected in the clipboard".to_string();
+            }
+            self.dialog = Some(Dialog::Add(AddMode::Direct, form));
+        }
+    }
+
+    fn open_add(&mut self, mode: AddMode, prefill: &str) {
+        let cfg = self.manager.config();
+        let form = match mode {
+            AddMode::Direct => dialogs::add_form(&cfg, prefill),
+            AddMode::Video => dialogs::video_form(&cfg, prefill),
+            AddMode::Torrent => dialogs::torrent_form(prefill),
+        };
+        self.dialog = Some(Dialog::Add(mode, form));
     }
 
     fn request_quit(&mut self) {
@@ -361,8 +395,9 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
             KeyCode::End | KeyCode::Char('G') => self.selected = usize::MAX / 2,
             KeyCode::Tab | KeyCode::Left => self.focus = if self.focus == Focus::List { Focus::Sidebar } else { Focus::List },
-            KeyCode::Char('a') => self.open_add(false, ""),
-            KeyCode::Char('v') => self.open_add(true, ""),
+            KeyCode::Char('a') => self.open_add(AddMode::Direct, ""),
+            KeyCode::Char('v') => self.open_add(AddMode::Video, ""),
+            KeyCode::Char('T') => self.open_add(AddMode::Torrent, ""),
             KeyCode::Char(' ') | KeyCode::Char('p') => {
                 for id in self.targets() {
                     self.manager.toggle(id);
@@ -497,15 +532,17 @@ impl App {
         let Some(dialog) = self.dialog.take() else { return };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.dialog = match dialog {
-            Dialog::Add(mut form) => {
-                if ctrl && key.code == KeyCode::Char('f') {
+            Dialog::Add(mode, mut form) => {
+                if ctrl && key.code == KeyCode::Char('f') && mode == AddMode::Video {
                     self.fetch_video_info(&mut form);
-                    Some(Dialog::Add(form))
+                    Some(Dialog::Add(mode, form))
+                } else if ctrl && key.code == KeyCode::Char('o') && mode == AddMode::Torrent {
+                    self.open_torrent_picker(form)
                 } else {
                     match form.handle_key(key) {
                         FormEvent::Cancel => None,
-                        FormEvent::None => Some(Dialog::Add(form)),
-                        FormEvent::Submit => self.submit_add(form),
+                        FormEvent::None => Some(Dialog::Add(mode, form)),
+                        FormEvent::Submit => self.submit_add(mode, form),
                     }
                 }
             }
@@ -585,7 +622,10 @@ impl App {
                 _ => Some(Dialog::Confirm { text, action }),
             },
             Dialog::Links(mut state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => None,
+                KeyCode::Esc | KeyCode::Char('q') => match state.purpose {
+                    LinksPurpose::TorrentFiles(form) => Some(Dialog::Add(AddMode::Torrent, form)),
+                    LinksPurpose::Grabbed => None,
+                },
                 KeyCode::Up | KeyCode::Char('k') => {
                     state.cursor = state.cursor.saturating_sub(1);
                     Some(Dialog::Links(state))
@@ -606,15 +646,21 @@ impl App {
                     Some(Dialog::Links(state))
                 }
                 KeyCode::Enter => {
-                    let reqs: Vec<NewDownload> = state
-                        .items
-                        .iter()
-                        .filter(|i| i.1)
-                        .map(|(l, _)| NewDownload { url: l.url.clone(), start: true, ..NewDownload::default() })
-                        .collect();
-                    let report = self.manager.add_many(reqs);
-                    self.toast(format!("Added {} download(s), {} skipped", report.ids.len(), report.errors.len()));
-                    None
+                    let chosen: Vec<String> = state.items.iter().filter(|i| i.1).map(|(l, _)| l.url.clone()).collect();
+                    match state.purpose {
+                        LinksPurpose::TorrentFiles(mut form) => {
+                            for path in &chosen {
+                                form.append("sources", &sources::quote_if_needed(path));
+                            }
+                            Some(Dialog::Add(AddMode::Torrent, form))
+                        }
+                        LinksPurpose::Grabbed => {
+                            let template = NewDownload { start: true, ..NewDownload::default() };
+                            let report = self.manager.add_items(chosen, &template);
+                            self.toast(format!("Added {} download(s), {} skipped", report.ids.len(), report.errors.len()));
+                            None
+                        }
+                    }
                 }
                 _ => Some(Dialog::Links(state)),
             },
@@ -644,18 +690,55 @@ impl App {
         });
     }
 
-    fn submit_add(&mut self, mut form: Form) -> Option<Dialog> {
+    /// Lists the `.torrent` files found in the usual folders so they can be picked.
+    fn open_torrent_picker(&mut self, mut form: Form) -> Option<Dialog> {
         let cfg = self.manager.config();
-        match dialogs::build_add(&form, &cfg) {
+        let mut folders: Vec<std::path::PathBuf> = vec![std::env::current_dir().unwrap_or_default(), cfg.download_dir.clone()];
+        if let Some(dirs) = directories::UserDirs::new() {
+            folders.extend(dirs.download_dir().map(|p| p.to_path_buf()));
+            folders.extend(dirs.desktop_dir().map(|p| p.to_path_buf()));
+            folders.push(dirs.home_dir().to_path_buf());
+        }
+        let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+        for folder in folders {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_file() && detect::is_torrent_source(&path.to_string_lossy()) {
+                    let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                    let text = path.to_string_lossy().to_string();
+                    if !found.iter().any(|(_, p)| *p == text) {
+                        found.push((modified, text));
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.truncate(300);
+        if found.is_empty() {
+            form.note = "No .torrent file found in the current, Downloads, Desktop or home folders".to_string();
+            return Some(Dialog::Add(AddMode::Torrent, form));
+        }
+        let items = found.into_iter().map(|(_, url)| (Link { url }, false)).collect();
+        Some(Dialog::Links(LinksState { items, cursor: 0, purpose: LinksPurpose::TorrentFiles(form) }))
+    }
+
+    fn submit_add(&mut self, mode: AddMode, mut form: Form) -> Option<Dialog> {
+        let cfg = self.manager.config();
+        let built = match mode {
+            AddMode::Direct => dialogs::build_direct(&form),
+            AddMode::Video => dialogs::build_video(&form, &cfg),
+            AddMode::Torrent => dialogs::build_torrent(&form),
+        };
+        match built {
             Err(e) => {
                 form.note = util::one_line(&e);
-                Some(Dialog::Add(form))
+                Some(Dialog::Add(mode, form))
             }
-            Ok((text, template)) => {
-                let report = self.manager.add_text(&text, &template);
+            Ok((items, template)) => {
+                let report = self.manager.add_items(items, &template);
                 if report.ids.is_empty() {
                     form.note = report.errors.join(" | ");
-                    return Some(Dialog::Add(form));
+                    return Some(Dialog::Add(mode, form));
                 }
                 let mut msg = format!("Added {} download(s)", report.ids.len());
                 if !report.errors.is_empty() {
@@ -737,7 +820,8 @@ impl App {
     /// Adds links passed on the command line.
     pub fn add_startup(&mut self, urls: Vec<String>) {
         let template = NewDownload { start: true, ..NewDownload::default() };
-        let report = self.manager.add_text(&urls.join(" "), &template);
+        let items: Vec<String> = urls.iter().map(|u| sources::normalize(u)).collect();
+        let report = self.manager.add_items(items, &template);
         if !report.errors.is_empty() {
             self.manager.log(LogLevel::Warn, report.errors.join("; "));
         }

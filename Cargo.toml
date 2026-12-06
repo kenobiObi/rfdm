@@ -36,6 +36,7 @@ suppaftp = { version = "8", features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = "0.8"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 which = "6"
 librqbit = { version = "8", optional = true }
