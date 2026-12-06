@@ -106,10 +106,10 @@ src/tools.rs (yt-dlp/ffmpeg) · checksum.rs · limiter.rs · detect.rs · catego
 
 # rfdm — gestionnaire de téléchargements en terminal (Rust)
 
-Gestionnaire de téléchargements multiplateforme (Linux, Windows, macOS) en interface terminal,
-inspiré de Free Download Manager : téléchargements multi-connexions, reprise, file d'attente,
-planificateur, limitation de débit, vidéos de 1000+ sites, BitTorrent, FTP, téléchargements par
-lots, Metalink, etc.
+A cross-platform (Linux, Windows, macOS) download manager with a terminal-based interface,
+inspired by Free Download Manager: features include multi-connection downloads,
+resuming, a download queue, bandwidth limiting, support for videos from 1,000+ sites,
+BitTorrent, FTP, Metalink, and more.
 
 ## Compilation
 
@@ -120,8 +120,8 @@ cargo build --release
 cargo build --release --no-default-features        # sans BitTorrent (build plus rapide)
 ```
 
-**yt-dlp** est téléchargé automatiquement au premier téléchargement vidéo ; **ffmpeg** doit être
-installé séparément (fusion vidéo+audio, conversion audio). `rfdm doctor` affiche ce qui est détecté.
+**yt-dlp** is downloaded automatically upon the first video download; **ffmpeg** must be
+installed separately (video+audio merging, audio conversion). `rfdm doctor` displays what is detected.
 
 ## Utilisation rapide
 
@@ -132,5 +132,4 @@ installé séparément (fusion vidéo+audio, conversion audio). `rfdm doctor` af
 * without interface : `rfdm get <liens> -o DOSSIER -c 8 --limit 2000`
 
 ## Limites par rapport à FDM
-Pas de SFTP/FTPS, pas d'extension navigateur fournie (mais une API locale protégée par jeton),
-pas de télécommande mobile, araignée HTML limitée à une page, pas de démarrage automatique avec l'OS.
+No SFTP/FTPS, no browser extension provided, no mobile remote control, HTML spider limited to a single page, and no automatic startup with the OS.
