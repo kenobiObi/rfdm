@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::category::Category;
 use crate::config::{Config, Paths};
 use crate::limiter::RateLimiter;
-use crate::model::{Download, DownloadId, Kind, Piece};
+use crate::model::{Download, DownloadId, Kind, Piece, TorrentFile};
 
 /// How a task ended when it did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub struct Meta {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub pieces: Option<Vec<Piece>>,
+    /// Files of a torrent, reported once its metadata is known.
+    pub files: Option<Vec<TorrentFile>>,
     /// Forget previously downloaded data (the remote file changed).
     pub reset: bool,
 }
@@ -233,6 +235,25 @@ pub fn target_dir(config: &Config, dl: &Download, category: Category) -> PathBuf
         dl.dir.clone()
     } else {
         config.download_dir.join(category.folder())
+    }
+}
+
+/// What a torrent contains, read from its metadata.
+pub struct TorrentListing {
+    pub name: String,
+    pub files: Vec<TorrentFile>,
+}
+
+/// Reads the file list of a magnet link or `.torrent` file without downloading anything.
+pub async fn inspect_torrent(config: &Config, source: &str) -> Result<TorrentListing> {
+    #[cfg(feature = "torrent")]
+    {
+        torrent::inspect(config, source).await
+    }
+    #[cfg(not(feature = "torrent"))]
+    {
+        let _ = (config, source);
+        fatal("this build of rfdm does not include BitTorrent support (feature `torrent`)")
     }
 }
 

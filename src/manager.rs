@@ -310,6 +310,38 @@ impl Manager {
         self.pump(&mut st);
     }
 
+    /// Changes which files of a torrent are downloaded. A running torrent is restarted to apply
+    /// the change; a finished one downloads the newly selected files.
+    pub fn set_torrent_selection(&self, id: DownloadId, selected: &[bool]) {
+        let mut st = self.lock();
+        let mut restart = false;
+        if let Some(dl) = st.find_mut(id) {
+            if dl.files.len() != selected.len() {
+                return;
+            }
+            let newly_selected = dl.files.iter().zip(selected).any(|(f, &s)| s && !f.selected);
+            for (f, &s) in dl.files.iter_mut().zip(selected) {
+                f.selected = s;
+            }
+            let total: u64 = dl.files.iter().filter(|f| f.selected && !f.is_padding()).map(|f| f.size).sum();
+            dl.total = Some(total);
+            if dl.status.is_active() {
+                dl.status = Status::Queued;
+                restart = true;
+            } else if dl.status == Status::Completed && newly_selected {
+                dl.status = Status::Queued;
+                dl.completed_at = None;
+            }
+        }
+        if restart {
+            if let Some(run) = st.running.get(&id) {
+                run.cancel.cancel();
+            }
+        }
+        st.dirty = true;
+        self.pump(&mut st);
+    }
+
     /// Throws away partial data and downloads the file again from scratch.
     pub fn restart(&self, id: DownloadId) {
         let mut st = self.lock();
@@ -775,6 +807,7 @@ fn add_locked(st: &mut State, req: NewDownload) -> Result<DownloadId> {
         password: password.filter(|s| !s.is_empty()),
         checksum: req.checksum.clone(),
         video,
+        files: req.torrent_files.clone().unwrap_or_default(),
         added_at: util::now_ts(),
         completed_at: None,
         position: id,
@@ -841,6 +874,13 @@ fn apply_meta(dl: &mut Download, meta: Meta) {
     }
     if let Some(pieces) = meta.pieces {
         dl.pieces = pieces;
+    }
+    if let Some(files) = meta.files {
+        // Keep the user's selection when the file list is the same as before.
+        let same = dl.files.len() == files.len() && dl.files.iter().zip(&files).all(|(a, b)| a.path == b.path && a.size == b.size);
+        if !same {
+            dl.files = files;
+        }
     }
 }
 

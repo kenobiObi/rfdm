@@ -11,10 +11,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::dialogs::{self, AddMode};
 use super::form::{Form, FormEvent};
+use super::picker::{FilePicker, PickerEvent, PickerPurpose};
 use crate::category::Category;
 use crate::clipboard;
 use crate::manager::{LogLevel, Manager, State};
-use crate::model::{Download, DownloadId, NewDownload, Status, VideoQuality};
+use crate::engine::TorrentListing;
+use crate::model::{Download, DownloadId, Kind, NewDownload, Status, VideoQuality};
 use crate::spider::Link;
 use crate::tools::{self, VideoInfo};
 use crate::{detect, engine, import, sources, spider, util};
@@ -25,6 +27,8 @@ pub enum AppMsg {
     VideoInfo(Result<VideoInfo, String>),
     Links(Result<Vec<Link>, String>),
     Toast(String),
+    /// The file list of a torrent that is about to be added.
+    TorrentListing { source: String, template: NewDownload, result: Result<TorrentListing, String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +117,7 @@ pub enum Dialog {
     Prompt(Form, PromptAction),
     Confirm { text: String, action: ConfirmAction },
     Links(LinksState),
+    Files(FilePicker),
     Help,
     Log { scroll: usize },
 }
@@ -131,6 +136,10 @@ pub struct App {
     pub should_quit: bool,
     pub toast: Option<(String, Instant)>,
     pub clipboard_enabled: Arc<AtomicBool>,
+    /// File pickers waiting for the current dialog to close.
+    pub pending_pickers: std::collections::VecDeque<FilePicker>,
+    /// Number of torrents whose metadata is being read.
+    pub inspecting: usize,
 }
 
 impl App {
@@ -149,6 +158,8 @@ impl App {
             should_quit: false,
             toast: None,
             clipboard_enabled,
+            pending_pickers: std::collections::VecDeque::new(),
+            inspecting: 0,
         }
     }
 
@@ -228,11 +239,39 @@ impl App {
         } else if self.selected >= len {
             self.selected = len - 1;
         }
+        self.open_next_picker();
+    }
+
+    fn open_next_picker(&mut self) {
+        if self.dialog.is_none() {
+            if let Some(picker) = self.pending_pickers.pop_front() {
+                self.dialog = Some(Dialog::Files(picker));
+            }
+        }
     }
 
     pub fn on_msg(&mut self, msg: AppMsg) {
         match msg {
             AppMsg::Toast(t) => self.toast(t),
+            AppMsg::TorrentListing { source, mut template, result } => {
+                self.inspecting = self.inspecting.saturating_sub(1);
+                match result {
+                    Ok(listing) if listing.files.iter().filter(|f| !f.is_padding()).count() > 1 => {
+                        let purpose = PickerPurpose::New { source, template };
+                        self.pending_pickers.push_back(FilePicker::new(listing.name, listing.files, purpose));
+                        self.open_next_picker();
+                    }
+                    Ok(listing) => {
+                        template.torrent_files = Some(listing.files);
+                        let report = self.manager.add_items(vec![source], &template);
+                        self.toast(format!("Added {} torrent(s)", report.ids.len()));
+                    }
+                    Err(e) => self.toast(format!(
+                        "Cannot read {}: {e}. Add it with 'Choose files' off to download everything.",
+                        util::truncate_middle(&source, 40)
+                    )),
+                }
+            }
             AppMsg::Clipboard(text) => {
                 if self.dialog.is_none() && self.clipboard_enabled.load(Ordering::Relaxed) {
                     self.route_links(&text, true);
@@ -429,6 +468,7 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('F') => self.open_files_of_selected(),
             KeyCode::Char('o') => self.open_selected(false),
             KeyCode::Char('O') => self.open_selected(true),
             KeyCode::Char('c') => {
@@ -664,6 +704,22 @@ impl App {
                 }
                 _ => Some(Dialog::Links(state)),
             },
+            Dialog::Files(mut picker) => match picker.handle_key(key) {
+                PickerEvent::None => Some(Dialog::Files(picker)),
+                PickerEvent::Cancel => {
+                    self.toast("Torrent skipped");
+                    None
+                }
+                PickerEvent::Confirm => {
+                    if picker.selected_count() == 0 {
+                        picker.note = "Select at least one file".to_string();
+                        Some(Dialog::Files(picker))
+                    } else {
+                        self.apply_picker(picker);
+                        None
+                    }
+                }
+            },
             Dialog::Help => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?') => None,
                 _ => Some(Dialog::Help),
@@ -722,6 +778,56 @@ impl App {
         Some(Dialog::Links(LinksState { items, cursor: 0, purpose: LinksPurpose::TorrentFiles(form) }))
     }
 
+    /// Reads the metadata of every torrent in the background; the file picker opens as each
+    /// one arrives.
+    fn start_inspection(&mut self, items: Vec<String>, template: NewDownload) {
+        let cfg = self.manager.config();
+        for source in items {
+            self.inspecting += 1;
+            let (tx, cfg, template) = (self.tx.clone(), cfg.clone(), template.clone());
+            tokio::spawn(async move {
+                let read = tokio::time::timeout(std::time::Duration::from_secs(120), engine::inspect_torrent(&cfg, &source)).await;
+                let result = match read {
+                    Err(_) => Err("timed out waiting for the torrent metadata".to_string()),
+                    Ok(r) => r.map_err(|e| util::one_line(&e)),
+                };
+                let _ = tx.send(AppMsg::TorrentListing { source, template, result });
+            });
+        }
+        self.toast(format!("Reading {} torrent(s)… the file list opens when the metadata is received", self.inspecting));
+    }
+
+    fn apply_picker(&mut self, picker: FilePicker) {
+        match picker.purpose {
+            PickerPurpose::New { source, mut template } => {
+                template.torrent_files = Some(picker.files);
+                let report = self.manager.add_items(vec![source], &template);
+                match report.errors.first() {
+                    Some(e) => self.toast(e.clone()),
+                    None => self.toast("Torrent added"),
+                }
+            }
+            PickerPurpose::Existing(id) => {
+                let selected: Vec<bool> = picker.files.iter().map(|f| f.selected).collect();
+                self.manager.set_torrent_selection(id, &selected);
+                self.toast("File selection updated");
+            }
+        }
+    }
+
+    fn open_files_of_selected(&mut self) {
+        let Some(id) = self.selected_id() else { return };
+        let Some(dl) = self.manager.lock().find(id).cloned() else { return };
+        if dl.kind != Kind::Torrent {
+            self.toast("Only torrents have a file list");
+        } else if dl.files.is_empty() {
+            self.toast("The file list is read when the torrent starts: try again in a few seconds");
+        } else {
+            let picker = FilePicker::new(dl.display_name(), dl.files.clone(), PickerPurpose::Existing(id));
+            self.dialog = Some(Dialog::Files(picker));
+        }
+    }
+
     fn submit_add(&mut self, mode: AddMode, mut form: Form) -> Option<Dialog> {
         let cfg = self.manager.config();
         let built = match mode {
@@ -733,6 +839,10 @@ impl App {
             Err(e) => {
                 form.note = util::one_line(&e);
                 Some(Dialog::Add(mode, form))
+            }
+            Ok((items, template)) if mode == AddMode::Torrent && form.get_bool("choose") => {
+                self.start_inspection(items, template);
+                None
             }
             Ok((items, template)) => {
                 let report = self.manager.add_items(items, &template);

@@ -77,6 +77,23 @@ impl Piece {
     }
 }
 
+/// One file inside a torrent, with the user's choice of downloading it or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentFile {
+    /// Path relative to the torrent folder, always with `/` separators.
+    pub path: String,
+    pub size: u64,
+    pub selected: bool,
+}
+
+impl TorrentFile {
+    /// BEP 47 padding files (`.pad/<size>`) only align data to piece boundaries; they are never
+    /// shown to the user and are always kept.
+    pub fn is_padding(&self) -> bool {
+        self.path.starts_with(".pad/") || self.path.contains("/.pad/")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoQuality {
     Best,
@@ -200,6 +217,9 @@ pub struct Download {
     pub password: Option<String>,
     pub checksum: Option<Checksum>,
     pub video: Option<VideoOptions>,
+    /// Files of a torrent (filled once the metadata is known) and which of them to download.
+    #[serde(default)]
+    pub files: Vec<TorrentFile>,
     pub added_at: i64,
     pub completed_at: Option<i64>,
     /// Queue order: lower numbers start first.
@@ -262,6 +282,8 @@ pub struct NewDownload {
     pub checksum: Option<Checksum>,
     pub kind: KindChoice,
     pub video: Option<VideoOptions>,
+    /// File selection chosen before the torrent was added.
+    pub torrent_files: Option<Vec<TorrentFile>>,
     /// Start immediately (queued) instead of adding in the paused state.
     pub start: bool,
     pub expected_size: Option<u64>,

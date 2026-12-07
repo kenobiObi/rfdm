@@ -73,6 +73,7 @@ pub fn torrent_form(prefill: &str) -> Form {
         .with_intro("Magnet links and .torrent files (local paths or URLs), in any mix. Drop a file into the terminal to paste its path.")
         .text("sources", "Magnet links / .torrent", prefill, "Spaces separate items (quote paths with spaces). A folder adds all its .torrent files")
         .text("dir", "Save to", "", "Empty = default folder (Torrents)")
+        .boolean("choose", "Choose files", true, "Show the list of files of multi-file torrents and pick what to download (magnet links are read first)")
         .number("limit", "Download limit (KiB/s)", 0, "0 = unlimited")
         .boolean("start", "Start now", true, "Off = add in the paused state")
 }

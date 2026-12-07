@@ -66,24 +66,13 @@ Keys: press `?` in the application. Main ones: `a` add · `v` add video · `T` a
 Browser integration example:
 
 ```bash
-<<<<<<< HEAD
-git clone https://github.com/kenobiObi/rfdm.git && cd rfdm
-chmod +x install.sh
-bash install.sh
-=======
 curl -X POST -H "X-Token: <token from config.toml>" \
      -d '{"url":"https://example.org/file.zip","referer":"https://example.org/"}' \
      http://127.0.0.1:9614/add
->>>>>>> 6687744 (.. .)
 ```
 
 ## Files
 
-<<<<<<< HEAD
-```powershell
-git clone https://github.com/kenobiObi/rfdm.git && cd rfdm
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-=======
 * configuration: `config.toml` (user config dir) · list: `downloads.json` · log: `rfdm.log`
 * `downloads.json` may contain credentials/cookies: on Unix it is created with mode 0600.
 
@@ -99,17 +88,16 @@ src/tui/           app.rs (state, keys) ui.rs (drawing) form.rs dialogs.rs
 src/sources.rs (paths, quotes, file:// and folders of .torrent files)
 src/batch.rs · import.rs · spider.rs · server.rs · scheduler.rs · power.rs
 src/tools.rs (yt-dlp/ffmpeg) · checksum.rs · limiter.rs · detect.rs · category.rs · util.rs
->>>>>>> 6687744 (.. .)
 ```
 
 ---
 
 # rfdm — gestionnaire de téléchargements en terminal (Rust)
 
-A cross-platform (Linux, Windows, macOS) download manager with a terminal-based interface,
-inspired by Free Download Manager: features include multi-connection downloads,
-resuming, a download queue, bandwidth limiting, support for videos from 1,000+ sites,
-BitTorrent, FTP, Metalink, and more.
+Gestionnaire de téléchargements multiplateforme (Linux, Windows, macOS) en interface terminal,
+inspiré de Free Download Manager : téléchargements multi-connexions, reprise, file d'attente,
+planificateur, limitation de débit, vidéos de 1000+ sites, BitTorrent, FTP, téléchargements par
+lots, Metalink, etc.
 
 ## Compilation
 
@@ -120,16 +108,17 @@ cargo build --release
 cargo build --release --no-default-features        # sans BitTorrent (build plus rapide)
 ```
 
-**yt-dlp** is downloaded automatically upon the first video download; **ffmpeg** must be
-installed separately (video+audio merging, audio conversion). `rfdm doctor` displays what is detected.
+**yt-dlp** est téléchargé automatiquement au premier téléchargement vidéo ; **ffmpeg** doit être
+installé séparément (fusion vidéo+audio, conversion audio). `rfdm doctor` affiche ce qui est détecté.
 
 ## Utilisation rapide
 
-* `a` add link · `v` add video · `T` add a torrent (magnet link and .torrent file both, `Ctrl+O` to select file) · `Espace` pause/continue · `d` delete
-* `Entrée` proprieties · `/` research · `t` traffic mode · `z` planner · `,` settings
-* `?` help · `q` quit (downloads will be resume in next launch)
+* `a` ajouter un lien · `v` ajouter une vidéo · `T` ajouter un torrent (liens magnet et fichiers .torrent ensemble, `Ctrl+O` pour choisir des fichiers) · `Espace` pause/reprise · `d` supprimer
+* `Entrée` propriétés · `/` rechercher · `t` mode de trafic · `z` planificateur · `,` réglages
+* `?` aide complète · `q` quitter (les téléchargements sont repris au prochain lancement)
 * Lots : `img[001-100].jpg`, `[a-e]`, `[1-20:5]`, `fichier.[png,jpg]`
-* without interface : `rfdm get <liens> -o DOSSIER -c 8 --limit 2000`
+* Sans interface : `rfdm get <liens> -o DOSSIER -c 8 --limit 2000`
 
 ## Limites par rapport à FDM
-No SFTP/FTPS, no browser extension provided, no mobile remote control, HTML spider limited to a single page, and no automatic startup with the OS.
+Pas de SFTP/FTPS, pas d'extension navigateur fournie (mais une API locale protégée par jeton),
+pas de télécommande mobile, araignée HTML limitée à une page, pas de démarrage automatique avec l'OS.

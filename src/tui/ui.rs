@@ -9,6 +9,7 @@ use ratatui::Frame;
 use super::app::{count_for, App, Dialog, Filter, Focus, LinksPurpose};
 use super::dialogs::AddMode;
 use super::form::{FieldKind, Form};
+use super::picker::{Check, FilePicker};
 use crate::manager::{LogLevel, State};
 use crate::model::{Download, Status};
 use crate::util::{format_bytes, format_eta, format_speed, format_timestamp, truncate_middle};
@@ -242,6 +243,12 @@ fn draw_details(frame: &mut Frame, area: Rect, dl: Option<&Download>) {
         ),
         kv("Added", format!("{}{}", format_timestamp(d.added_at), d.completed_at.map(|t| format!("   completed: {}", format_timestamp(t))).unwrap_or_default())),
     ];
+    if d.kind == crate::model::Kind::Torrent && !d.files.is_empty() {
+        let shown = || d.files.iter().filter(|f| !f.is_padding());
+        let selected = shown().filter(|f| f.selected).count();
+        let (sel_size, all_size): (u64, u64) = (shown().filter(|f| f.selected).map(|f| f.size).sum(), shown().map(|f| f.size).sum());
+        lines.push(kv("Files", format!("{selected} of {} selected ({} of {})   press F to choose", shown().count(), format_bytes(sel_size), format_bytes(all_size))));
+    }
     if let Some(err) = &d.error {
         lines.push(Line::from(vec![Span::styled(format!("{:<11}", "Error"), label), Span::styled(err.clone(), Style::default().fg(Color::Red))]));
     } else if !d.detail.is_empty() {
@@ -333,6 +340,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, st: &State) {
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
         }
+        Dialog::Files(picker) => draw_picker(frame, area, picker),
         Dialog::Help => {
             let rect = centered(area, 78, area.height.saturating_sub(2).min(34));
             frame.render_widget(Clear, rect);
@@ -441,6 +449,72 @@ fn draw_form(frame: &mut Frame, area: Rect, form: &Form, footer: &str) {
     frame.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Gray)), parts[4]);
 }
 
+fn draw_picker(frame: &mut Frame, area: Rect, p: &FilePicker) {
+    let rect = centered(area, area.width.saturating_sub(6).min(120), area.height.saturating_sub(2));
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Torrent files ")
+        .border_style(Style::default().fg(Color::Green));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
+
+    frame.render_widget(Paragraph::new(p.title.clone()).style(Style::default().add_modifier(Modifier::BOLD)), parts[0]);
+    let filter_text = if p.filtering { format!("Filter: {}█", p.filter) } else if p.filter.is_empty() { "Filter by name: press /".to_string() } else { format!("Filter: {}", p.filter) };
+    let filter_style = if p.filtering { Style::default().fg(Color::Yellow) } else { Style::default().fg(Color::DarkGray) };
+    let totals = format!("{} of {} files · {} of {}", p.selected_count(), p.shown_count(), format_bytes(p.selected_size()), format_bytes(p.total_size()));
+    let row = Layout::horizontal([Constraint::Min(10), Constraint::Length(totals.chars().count() as u16 + 1)]).split(parts[1]);
+    frame.render_widget(Paragraph::new(filter_text).style(filter_style), row[0]);
+    frame.render_widget(Paragraph::new(totals).style(Style::default().fg(Color::Green)).alignment(Alignment::Right), row[1]);
+    frame.render_widget(Paragraph::new("─".repeat(parts[2].width as usize)).style(Style::default().fg(Color::DarkGray)), parts[2]);
+
+    let rows = p.visible();
+    let height = parts[3].height as usize;
+    let cursor = p.cursor.min(rows.len().saturating_sub(1));
+    let start = cursor.saturating_sub(height.saturating_sub(1));
+    let width = parts[3].width as usize;
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(height)
+        .map(|(pos, &i)| {
+            let node = &p.nodes[i];
+            let mark = match p.check_state(i) {
+                Check::All => "[x]",
+                Check::Some => "[-]",
+                Check::None => "[ ]",
+            };
+            let arrow = if node.file.is_some() { " " } else if p.collapsed[i] { "▸" } else { "▾" };
+            let size = format_bytes(node.size);
+            let indent = "  ".repeat(node.depth);
+            let used = indent.chars().count() + 6;
+            let name = truncate_middle(&node.name, width.saturating_sub(used + 13));
+            let left = format!("{indent}{arrow} {mark} {name}");
+            let pad = width.saturating_sub(left.chars().count() + size.chars().count());
+            let text = format!("{left}{}{size}", " ".repeat(pad));
+            let mut style = match (node.file, p.check_state(i)) {
+                (None, _) => Style::default().fg(Color::Yellow),
+                (Some(_), Check::None) => Style::default().fg(Color::DarkGray),
+                _ => Style::default(),
+            };
+            if pos == cursor {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            Line::styled(text, style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), parts[3]);
+    if !p.note.is_empty() {
+        frame.render_widget(Paragraph::new(p.note.clone()).style(Style::default().fg(Color::Red)), parts[4]);
+    }
+    frame.render_widget(
+        Paragraph::new("Space toggle · ←→ fold · a all/none (visible) · i invert · / filter · Enter confirm · Esc skip").style(Style::default().fg(Color::Gray)),
+        parts[5],
+    );
+}
+
 const HELP: &[&str] = &[
     "Downloads",
     "  a  add link(s) (HTTP/FTP)   v  add a video (YouTube & 1000+ sites)",
@@ -449,7 +523,7 @@ const HELP: &[&str] = &[
     "  r  restart from scratch   R  retry all failed",
     "  d/Del  remove from list   D  remove and delete files    C  clear completed",
     "  Enter  properties         l  speed limit of the selection",
-    "  K/J or +/-  move in the queue",
+    "  K/J or +/-  move in the queue    F  choose the files of a torrent",
     "  x  mark/unmark (actions apply to marked downloads)   M  clear marks",
     "Files",
     "  o  open file   O  open folder   c  copy link",

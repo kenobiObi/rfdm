@@ -3,6 +3,7 @@
 mod app;
 mod dialogs;
 mod form;
+mod picker;
 mod ui;
 
 use std::io::{stdout, Stdout};
